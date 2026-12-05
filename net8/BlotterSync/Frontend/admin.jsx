@@ -3,8 +3,9 @@ import { flushSync } from "react-dom";
 import { api, clearSession, request, when } from "./api";
 import { Brand } from "./workspace";
 import { Badge, Button, Metrics, SyncLabel } from "./workspace-views";
+import { IncidentTrends } from "./incident-trends";
 
-const sections = { records: "Digital blotter", analytics: "Spatial analytics", reports: "Reports", notices: "Notifications" };
+const sections = { records: "Digital blotter", trends: "Incident trends", analytics: "Spatial analytics", reports: "Reports", notices: "Notifications" };
 const initialAdvisory = { message: "", severity: "Info", expires: "" };
 
 export function Administrator() {
@@ -80,7 +81,8 @@ export function Administrator() {
       <h1 className="standalone-title">Administrator dashboard</h1>
       {data?.me && <p className="mb-5 text-sm text-desk-muted">Signed in as {data.me.name} · {data.me.role}</p>}
       <nav className="mb-6 flex flex-wrap gap-2" aria-label="Dashboard">
-        {Object.entries(sections).map(([id, label]) => <Button key={id} kind={id === view ? "primary" : "secondary"}
+        {Object.entries(sections).filter(([id]) => id !== "trends" || data?.me.role === "Admin")
+          .map(([id, label]) => <Button key={id} kind={id === view ? "primary" : "secondary"}
           aria-current={id === view ? "page" : undefined} onClick={() => { setView(id); setError(""); setMessage(""); }}>{label}</Button>)}
       </nav>
       {error && <p className="error-banner" role="alert">{error}</p>}
@@ -94,6 +96,8 @@ export function Administrator() {
           <AdminRecords records={data.records} />
         </section>
       </>}
+      {data?.me.role === "Admin" && view === "trends" &&
+        <IncidentTrends call={call} categories={data.categories} demo={data.me.demo} />}
       {data && view === "analytics" && <section className="standalone-panel">
         <h2 className="mt-0">Spatial analytics</h2>
         <a href="/staff-analytics.html">Open incident density and peak hours</a>
@@ -101,7 +105,7 @@ export function Administrator() {
       {data && view === "reports" && <section className="standalone-panel">
         <h2 className="mt-0">Export official documents</h2>
         <div className="flex flex-wrap gap-3"><Button onClick={printReport}>Print blotter report</Button>
-          {data.me.role === "Admin" && <Button kind="primary" onClick={download} disabled={exporting}>Export analytics CSV</Button>}</div>
+          {data.me.role === "Admin" && <Button kind="primary" onClick={download} disabled={exporting}>Export blotter CSV</Button>}</div>
         {data.me.role === "Admin" && <p><a href="/staff-analytics.html#monthly-report">Open monthly statistics and draft PDF</a></p>}
       </section>}
       {data && view === "notices" && <>

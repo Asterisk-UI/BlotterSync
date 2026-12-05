@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <UserSecretsId>BlotterSync-local-development</UserSecretsId>
     <ImplicitUsings>enable</ImplicitUsings>
+    <DefaultItemExcludes>$(DefaultItemExcludes);App_Data/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

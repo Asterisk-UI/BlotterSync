@@ -60,6 +60,65 @@ function seedAdmin(database) {
   return { username, password };
 }
 
+function seedTrendRecords(database) {
+  const db = new DatabaseSync(database);
+  try {
+    const insertCategory = db.prepare("INSERT INTO Categories (Name, SeverityLevel) VALUES (?, 1)");
+    const categoryId = Number(insertCategory.run("Trend test category").lastInsertRowid);
+    insertCategory.run("Empty trend category");
+    const { OfficerId: officerId } = db.prepare("SELECT OfficerId FROM Officers WHERE Username = ?").get("layout.admin");
+    const day = 86400000;
+    const offset = 8 * 3600000;
+    const midnight = Math.floor((Date.now() + offset) / day) * day - offset;
+    const insert = db.prepare(`
+      INSERT INTO BlotterRecords (TrackingNumber, CategoryId, DeskOfficerId, IncidentDate, Location, Status, Narrative)
+      VALUES (?, ?, ?, ?, 'Fixture location', ?, 'Fixture narrative')
+    `);
+    const records = [
+      ["current-start", midnight - 7 * day, "Pending"],
+      ["current-end", midnight - 1, "Resolved"],
+      ["previous-start", midnight - 14 * day, "Resolved"],
+      ["previous-end", midnight - 7 * day - 1, "Pending"],
+      ["too-old", midnight - 14 * day - 1, "Pending"],
+      ["today", midnight, "Pending"],
+      ["archived", midnight - 6 * day, "Archived"],
+    ];
+    for (const [name, date, status] of records) {
+      const timestamp = new Date(date).toISOString().slice(0, -1).replace("T", " ");
+      insert.run("TREND-" + name, categoryId, officerId, timestamp, status);
+    }
+    return categoryId;
+  } finally {
+    db.close();
+  }
+}
+
+async function checkTrendApi(base, admin, categoryId) {
+  const path = base + "/api/staff/incident-trends";
+  assert.equal((await fetch(path)).status, 401);
+  const officer = await fetch(base + "/api/Auth/Demo", { method: "POST" });
+  const officerHeaders = { Authorization: "Bearer " + (await officer.json()).token };
+  assert.equal((await fetch(path, { headers: officerHeaders })).status, 403);
+  const login = await fetch(base + "/api/Auth/Login", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(admin),
+  });
+  assert.ok(login.ok, "The administrator could not sign in for the trend API checks.");
+  const headers = { Authorization: "Bearer " + (await login.json()).token };
+  const response = await fetch(path + "?days=7&categoryId=" + categoryId, { headers });
+  assert.ok(response.ok, "The filtered trend request failed.");
+  assert.match(response.headers.get("Cache-Control"), /no-store/);
+  const trends = await response.json();
+  assert.equal(trends.current.total, 2);
+  assert.equal(trends.previous.total, 2);
+  assert.deepEqual(trends.buckets.map(bucket => bucket.count), [1, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(trends.categories, [{ id: categoryId, name: "Trend test category", count: 2 }]);
+  assert.deepEqual(trends.statuses, [{ name: "Pending", count: 1 }, { name: "Resolved", count: 1 }]);
+  assert.doesNotMatch(JSON.stringify(trends), /Fixture narrative|Fixture location|TREND-/);
+  assert.equal((await fetch(path + "?days=365", { headers })).status, 400);
+  assert.equal((await fetch(path + "?categoryId=0", { headers })).status, 400);
+  console.log("PASS incident trends API");
+}
+
 async function visible(locator, context) {
   try {
     await locator.waitFor({ state: "visible", timeout: 6000 });
@@ -128,8 +187,9 @@ async function dashboard(page, base, mobile, admin) {
   if (mobile) {
     const cards = page.getByRole("list", { name: "Incident records" });
     await visible(cards, "Mobile administrator records should appear as readable cards.");
-    await cards.getByText("Incident narrative", { exact: true }).first().click();
-    await visible(cards.getByText(/The property boundaries have not been verified/),
+    const boundary = cards.getByRole("listitem").filter({ hasText: "Purok 3, Malanday" });
+    await boundary.getByText("Incident narrative", { exact: true }).click();
+    await visible(boundary.getByText(/The property boundaries have not been verified/),
       "An expanded mobile record did not show its narrative.");
   } else {
     await visible(page.getByRole("table"), "Desktop administrator records should appear in a table.");
@@ -140,7 +200,7 @@ async function dashboard(page, base, mobile, admin) {
   await noHorizontalOverflow(page, "Encode dialog");
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Reports", exact: true }).click();
-  await visible(page.getByRole("button", { name: "Export analytics CSV" }), "Administrator export action is missing.");
+  await visible(page.getByRole("button", { name: "Export blotter CSV" }), "Administrator export action is missing.");
   await noHorizontalOverflow(page, "Administrator reports");
   await page.getByRole("button", { name: "Notifications", exact: true }).click();
   await visible(heading(page, "Safety advisories", 2), "The administrator advisory editor did not render.");
@@ -148,6 +208,17 @@ async function dashboard(page, base, mobile, admin) {
   await noHorizontalOverflow(page, "Administrator advisories");
   await page.getByRole("button", { name: "Digital blotter", exact: true }).click();
   await visible(heading(page, "Incident management", 2), "The dashboard did not return to the register.");
+  await page.getByRole("button", { name: "Incident trends", exact: true }).click();
+  await visible(heading(page, "Incidents by week", 3), "The weekly trends chart did not load.");
+  await noHorizontalOverflow(page, "Weekly incident trends");
+  await page.getByLabel("Reporting period").selectOption("7");
+  await page.getByLabel("Incident category").selectOption({ label: "Empty trend category" });
+  await visible(page.getByText("No incidents match this period and category."), "The trends empty state did not render.");
+  await page.getByLabel("Incident category").selectOption({ label: "Trend test category" });
+  await visible(heading(page, "Incidents by day", 3), "The daily trends chart did not load.");
+  await visible(page.getByText("2 recorded incidents in the selected period."), "The category filter did not update the totals.");
+  await visible(heading(page, "Current case status", 3), "The case status breakdown did not render.");
+  await noHorizontalOverflow(page, "Daily incident trends");
 }
 
 async function kiosk(page, base) {
@@ -220,6 +291,8 @@ let browser;
 try {
   const base = await findServer(server, () => log);
   const admin = seedAdmin(database);
+  const trendCategory = seedTrendRecords(database);
+  await checkTrendApi(base, admin, trendCategory);
   browser = await chromium.launch({ executablePath: process.env.LAYOUT_BROWSER_PATH });
   const checks = [["workspace", workspace], ["dashboard", (page, url, mobile) => dashboard(page, url, mobile, admin)], ["kiosk", kiosk]];
   let passed = 0;
