@@ -9,8 +9,15 @@ public sealed class CodexAgent(IConfiguration config)
     public bool Enabled => string.Equals(config["AI:Provider"], "codex", StringComparison.OrdinalIgnoreCase);
     public string? Model => config["AI:CodexModel"];
 
-    public async Task<AgentResult> RunAsync(AgentRequest request, IncidentSource? source, string[] categories,
-        List<AgentStep> steps, CancellationToken ct)
+    public async Task<AgentResult> RunAsync(AgentEvidence evidence, AgentTrace trace, CancellationToken ct)
+        => AgentDraft.ParseDraft(await CompleteAsync(AgentDraft.Instructions, AgentDraft.SerializeEvidence(evidence), AgentDraft.Schema, trace, ct),
+            Model ?? "Codex", trace);
+
+    public async Task<ChatReply> ChatAsync(string evidence, AgentTrace trace, CancellationToken ct)
+        => AgentChat.ParseReply(await CompleteAsync(AgentChat.Instructions, evidence, AgentChat.Schema, trace, ct), Model ?? "Codex", trace);
+
+    private async Task<string> CompleteAsync(string instructions, string serialized, System.Text.Json.JsonElement schemaJson,
+        AgentTrace trace, CancellationToken ct)
     {
         var directory = Directory.CreateTempSubdirectory("blottersync-codex-");
         try
@@ -21,34 +28,37 @@ public sealed class CodexAgent(IConfiguration config)
                 throw new AgentFailure("Codex needs a ChatGPT sign-in. Run codex login as the account running BlotterSync, then retry.");
 
             var schema = Path.Combine(directory.FullName, "draft.schema.json");
-            await File.WriteAllTextAsync(schema, AgentDraft.Schema.GetRawText(), ct);
+            await File.WriteAllTextAsync(schema, schemaJson.GetRawText(), ct);
             var args = new List<string>
             {
                 "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
                 "--sandbox", "read-only", "--color", "never", "--output-schema", schema,
                 "-c", "approval_policy=never", "-c", "model_provider=openai", "-c", "project_doc_max_bytes=0",
                 "-c", "model_reasoning_effort=low", "-c", "web_search=disabled", "-c", "history.persistence=none",
-                "-c", "hide_agent_reasoning=true",
-                "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "plugins",
-                "--disable", "apps", "--disable", "view_image", "--disable", "image_generation",
-                "--disable", "multi_agent", "--disable", "multi_agent_v2", "--disable", "goals",
-                "--enable", "skip_host_skill_discovery"
+                "-c", "hide_agent_reasoning=true"
             };
+            // Codex versions add and remove feature flags; an unknown flag makes codex exec fail.
+            // Pass only the flags this installation reports, and fall back to the full list if it cannot say.
+            var available = await FeaturesAsync(directory.FullName, ct);
+            foreach (var feature in DisabledFeatures.Where(f => available is null || available.Contains(f))) args.AddRange(["--disable", feature]);
+            foreach (var feature in EnabledFeatures.Where(f => available is null || available.Contains(f))) args.AddRange(["--enable", feature]);
             if (!string.IsNullOrWhiteSpace(Model)) args.AddRange(["--model", Model]);
             args.Add("-");
 
             var prompt = $"""
-                {AgentDraft.Instructions}
-                All evidence is included below. Produce the draft directly from it. Do not use tools.
+                {instructions}
+                All evidence is included below. Produce the answer directly from it. Do not use tools.
 
                 Evidence as JSON:
-                {AgentDraft.SerializeEvidence(request, source, categories)}
+                {serialized}
                 """;
+            trace.Log("user", "evidence", serialized);
+            trace.Begin();
             var reply = await InvokeAsync(directory.FullName, args, prompt, ct);
             if (reply.ExitCode != 0)
-                throw new AgentFailure("Codex could not finish the draft. Check your ChatGPT sign-in, Codex usage limits and connection, then retry.");
+                throw new AgentFailure("Codex could not finish. Check your ChatGPT sign-in, Codex usage limits and connection, then retry.");
 
-            return AgentDraft.ParseDraft(reply.Output.Trim(), Model ?? "Codex", steps);
+            return reply.Output.Trim();
         }
         catch (Win32Exception)
         {
@@ -65,6 +75,30 @@ public sealed class CodexAgent(IConfiguration config)
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+    }
+
+    private static readonly string[] DisabledFeatures =
+    [
+        "shell_tool", "unified_exec", "shell_snapshot", "plugins", "apps", "view_image", "image_generation",
+        "multi_agent", "multi_agent_v2", "goals", "browser_use", "browser_use_external", "computer_use",
+        "in_app_browser", "hooks", "memories", "skill_search", "tool_suggest", "standalone_web_search"
+    ];
+    private static readonly string[] EnabledFeatures = ["skip_host_skill_discovery"];
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> FeatureCache = new();
+
+    private async Task<HashSet<string>?> FeaturesAsync(string directory, CancellationToken ct)
+    {
+        var executable = config["AI:CodexExecutable"] ?? "codex";
+        if (FeatureCache.TryGetValue(executable, out var cached)) return cached;
+        var listing = await InvokeAsync(directory, ["features", "list"], null, ct);
+        if (listing.ExitCode != 0) return null;
+        var features = listing.Output.Split('\n')
+            .Select(line => line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            .Where(parts => parts.Length >= 2 && parts[1] != "removed")
+            .Select(parts => parts[0]).ToHashSet(StringComparer.Ordinal);
+        if (features.Count == 0) return null;
+        FeatureCache[executable] = features;
+        return features;
     }
 
     private async Task<(int ExitCode, string Output)> InvokeAsync(string directory, IReadOnlyList<string> args,
